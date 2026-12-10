@@ -1,7 +1,4 @@
-# Lightweight formula-tap CI for Ryan-AI-Studios/homebrew-tap.
-# Does not require a full brew install matrix (macOS Apple Silicon smoke is
-# documented for manual / post-release verification). Validates structure
-# that release bump automation depends on.
+# Homebrew tap CI: validate the formula, then smoke Linuxbrew and the live Apple Silicon consumer path.
 
 name: ci
 
@@ -10,12 +7,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -306,3 +304,109 @@ jobs:
           fi
           brew test local/ledgerful-ci/ledgerful
           echo "brew install smoke OK"
+  # 0051 DoD-1: install the published formula on native Apple Silicon via the user command.
+  apple-silicon-consumer-smoke:
+    name: Homebrew Apple Silicon consumer install
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - name: Checkout the live tap formula
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Require native Apple Silicon Homebrew
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == "arm64" ]] || { echo "Expected native arm64; got $(uname -m)" >&2; exit 1; }
+          brew_prefix="$(brew --prefix)"
+          [[ "$brew_prefix" == "/opt/homebrew" ]] || { echo "Expected native Homebrew under /opt/homebrew; got $brew_prefix" >&2; exit 1; }
+          echo "Native architecture: $(uname -m)"
+          echo "Homebrew prefix: $brew_prefix"
+
+      - name: Read live tap formula version
+        id: formula
+        run: |
+          set -euo pipefail
+          versions="$(sed -nE 's/^[[:space:]]*version "([^"]+)"[[:space:]]*$/\1/p' ledgerful.rb)"
+          [[ -n "$versions" && "$versions" != *$'\n'* ]] || { echo "Expected one stable version literal in ledgerful.rb" >&2; exit 1; }
+          commit="$(git rev-parse HEAD)"
+          echo "version=$versions" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Live tap formula version: $versions"
+          echo "Live tap formula commit: $commit"
+
+      - name: Install through the public Homebrew tap command
+        env:
+          EXPECTED_VERSION: ${{ steps.formula.outputs.version }}
+          EXPECTED_COMMIT: ${{ steps.formula.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if command -v ledgerful >/dev/null 2>&1; then echo "ledgerful was already on PATH before installation" >&2; exit 1; fi
+          brew install Ryan-AI-Studios/tap/ledgerful
+          binary="$(command -v ledgerful)"
+          brew_prefix="$(brew --prefix)"
+          [[ "$binary" == "$brew_prefix/bin/ledgerful" ]] || { echo "ledgerful resolved outside Homebrew: $binary" >&2; exit 1; }
+          architectures="$(lipo -archs "$binary")"
+          [[ "$architectures" == "arm64" ]] || { echo "Expected a single arm64 Mach-O; got: $architectures" >&2; exit 1; }
+          tap_repo="$(brew --repo Ryan-AI-Studios/tap)"
+          actual_commit="$(git -C "$tap_repo" rev-parse HEAD)"
+          [[ "$actual_commit" == "$EXPECTED_COMMIT" ]] || { echo "Installed tap checkout differs from expected main commit: $actual_commit" >&2; exit 1; }
+          installed="$(brew list --versions --formula ledgerful)"
+          [[ "$installed" == "ledgerful $EXPECTED_VERSION" ]] || { echo "Installed formula version mismatch: $installed" >&2; exit 1; }
+
+          echo "Installed formula: Ryan-AI-Studios/tap/ledgerful @ $EXPECTED_VERSION"
+          echo "Installed tap commit: $actual_commit"
+          echo "Installed Mach-O architectures: $architectures"
+
+      - name: Record read-only Gatekeeper observations
+        run: |
+          set -euo pipefail
+          binary="$(command -v ledgerful)"
+          set +e
+          xattr -p com.apple.quarantine "$binary" >/dev/null 2>&1
+          xattr_status=$?
+          xattr "$binary" >/dev/null 2>&1
+          attrs_status=$?
+          spctl_output="$(spctl --assess --type execute --verbose "$binary" 2>&1)"
+          spctl_status=$?
+          set -e
+          if [[ $xattr_status -eq 0 ]]; then
+            quarantine="present"
+          elif [[ $attrs_status -eq 0 ]]; then
+            quarantine="not listed"
+          else
+            quarantine="attribute query unavailable"
+          fi
+          echo "com.apple.quarantine: $quarantine (xattr -p exit $xattr_status)"
+          echo "spctl assessment exit: $spctl_status"
+          printf '%s\n' "$spctl_output"
+          {
+            echo "### Apple Silicon Gatekeeper observations"
+            echo "- com.apple.quarantine attribute: $quarantine (xattr query exit $xattr_status)"
+            echo "- spctl assessment exit: $spctl_status"
+            echo "This is read-only diagnostic evidence; it does not change OS policy or establish first-launch quarantine behavior."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run installed consumer command
+        env:
+          EXPECTED_VERSION: ${{ steps.formula.outputs.version }}
+        run: |
+          set -euo pipefail
+          set +e
+          output="$(ledgerful --version 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          [[ $status -eq 0 ]] || exit "$status"
+          [[ "$output" == "ledgerful $EXPECTED_VERSION" || "$output" == "ledgerful $EXPECTED_VERSION "* ]] || { echo "Installed version output does not start with ledgerful $EXPECTED_VERSION: $output" >&2; exit 1; }
+          echo "Installed consumer command passed for $EXPECTED_VERSION"
